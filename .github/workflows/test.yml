@@ -11,4 +11,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: xcodebuild -version
-      - run: xcodebuild -project MausmarkPreview.xcodeproj -scheme 'Mausmark Preview' -configuration Debug -derivedDataPath build CODE_SIGNING_ALLOWED=NO test
+      - run: xcodebuild -project MausmarkPreview.xcodeproj -scheme 'Mausmark' -configuration Debug -derivedDataPath build CODE_SIGNING_ALLOWED=NO test

@@ -1,4 +1,4 @@
-# Mausmark Preview
+# Mausmark
 
 A native macOS Quick Look extension for Markdown files. Select a `.md`
 or `.markdown` file in Finder and press Space. Markdown is parsed by the
@@ -15,7 +15,7 @@ limitations](#known-limitations).
     spans, links, reference definitions, thematic breaks, hard and soft
     line breaks.
 -   Pipe tables with column alignment.
--   **Rendered** / **Plain Text** switch at the top of the preview.
+-   **Document** / **Plain Text** switch at the top of the preview.
 -   Live refresh when the file is saved, including atomic saves.
 -   Links open only for `http`, `https` and `mailto`; link titles appear
     as tooltips.
@@ -30,36 +30,57 @@ limitations](#known-limitations).
 ## Build and test
 
 Open `MausmarkPreview.xcodeproj` in Xcode and select the shared
-**Mausmark Preview** scheme.
+**Mausmark** scheme.
 
 For an unsigned build and tests from the command line:
 
-`sh xcodebuild -project MausmarkPreview.xcodeproj -scheme 'Mausmark Preview' -configuration Debug CODE_SIGNING_ALLOWED=NO build xcodebuild -project MausmarkPreview.xcodeproj -scheme 'Mausmark Preview' -configuration Debug CODE_SIGNING_ALLOWED=NO test `
+    xcodebuild -project MausmarkPreview.xcodeproj -scheme Mausmark -configuration Debug CODE_SIGNING_ALLOWED=NO build test
 
 The tests include file-watching cases that rely on real timing and take
 about 10 seconds.
 
 ## Install
 
+### From a release ZIP
+
+Unzip `Mausmark-<version>-macOS.zip`, drag `Mausmark.app` into
+`~/Applications` or `/Applications`, and open it once. The app quits
+automatically without a window; Finder loads the embedded extension when
+needed. These builds are ad-hoc signed, without Apple notarization. If
+macOS says it cannot verify the developer, and you trust the download,
+follow [Apple’s Open Anyway
+instructions](https://support.apple.com/en-us/102445). In System
+Settings, search for **Extensions** and enable Mausmark under **Quick
+Look** if needed. Select a Markdown file in Finder and press Space; the
+Mausmark preview has a **Document / Plain Text** switch.
+
+Maintainers: run `sh scripts/package-release.sh` to build the universal
+ZIP in `build/distribution/` and print its SHA-256 checksum. Before
+publishing, test the downloaded ZIP on clean installations of macOS 14
+and current macOS.
+
+### From Xcode with a development team
+
 Quick Look loads the extension only from a signed app. The project uses
 automatic signing without a committed team.
 
-1.  In Xcode, select your development team for the **Mausmark Preview**
-    and **MausmarkPreviewExtension** targets. If the bundle identifiers
+1.  In Xcode, select your development team for the **Mausmark** and
+    **MausmarkPreviewExtension** targets. If the bundle identifiers
     (`eu.myshkin.mausmark.preview`,
     `eu.myshkin.mausmark.preview.extension`) are not available to your
-    team, change them; the extension's identifier must start with the
-    app's.
+    team, change them; the extension’s identifier must start with the
+    app’s.
 2.  Build a Release copy:
-    `sh xcodebuild -project MausmarkPreview.xcodeproj -scheme 'Mausmark Preview' -configuration Release -derivedDataPath build -allowProvisioningUpdates DEVELOPMENT_TEAM=YOUR_TEAM_ID build `
-    The app is at `build/Build/Products/Release/Mausmark Preview.app`.
-3.  Copy the app to `/Applications` and open it once.
+    `xcodebuild -project MausmarkPreview.xcodeproj -scheme Mausmark -configuration Release -derivedDataPath build -allowProvisioningUpdates DEVELOPMENT_TEAM=YOUR_TEAM_ID build`
+    The app is at `build/Build/Products/Release/Mausmark.app`.
+3.  Copy the app to `~/Applications` or `/Applications` and open it
+    once.
 4.  Enable the extension in System Settings → General → Login Items &
     Extensions → Quick Look.
 5.  Select a Markdown file in Finder and press Space, or run
     `qlmanage -p file.md`.
 
-The extension registers for `net.daringfireball.markdown`, the system's
+The extension registers for `net.daringfireball.markdown`, the system’s
 Markdown type identifier. It does not register for plain text or change
 which app opens Markdown files.
 
@@ -68,7 +89,7 @@ which app opens Markdown files.
 -   Check registration: `pluginkit -m -v -p com.apple.quicklook.preview`
     should list `eu.myshkin.mausmark.preview.extension` with the path of
     the app you installed. If it points to an older copy, for example
-    one in Xcode's DerivedData, delete that copy and run `qlmanage -r`.
+    one in Xcode’s DerivedData, delete that copy and run `qlmanage -r`.
 -   Reset Quick Look after reinstalling: `qlmanage -r`.
 -   Logs: `log stream --process MausmarkPreviewExtension`, or filter by
     that process name in Console.
@@ -77,14 +98,13 @@ which app opens Markdown files.
 
 ## Uninstall
 
-Delete `Mausmark Preview.app` from `/Applications` and run
-`qlmanage -r`.
+Move the installed `Mausmark.app` to the Trash.
 
 ## Using the preview
 
-Choose **Plain Text** to see the source and **Rendered** to switch back.
+Choose **Plain Text** to see the source and **Document** to switch back.
 Saving the file keeps the selected mode; opening another preview starts
-in Rendered mode.
+in **Document** mode.
 
 While a preview is open, the extension watches the saved file and
 refreshes about 150 ms after changes stop. Unsaved editor changes are
@@ -97,7 +117,7 @@ to it again.
 From MacVim, open the current file in Quick Look with this command (the
 `:S` modifier shell-escapes the absolute path):
 
-`vim :!qlmanage -p %:p:S >/dev/null 2>&1 & `
+    :!qlmanage -p %:p:S >/dev/null 2>&1 &
 
 Leave the preview open and save the file to refresh it. No `backupcopy`
 change is required.
@@ -135,19 +155,18 @@ library updates.
     after an atomic save without access to its parent directory, and
     opening links with the system opener.
 -   The file watcher keeps a file descriptor open while a preview is
-    visible. Apple's Quick Look guidance recommends avoiding long-lived
+    visible. Apple’s Quick Look guidance recommends avoiding long-lived
     descriptors; behavior in the host is not yet checked.
 -   Not yet checked manually in the Quick Look host: appearance
     (light/dark), selection and copy, scrolling, rapid switching between
     files, long documents, memory use.
 -   Input must be UTF-8 (a BOM is accepted). The only size limit is the
-    parser's 2 GiB input bound.
+    parser’s 2 GiB input bound.
 -   Parsing always runs to completion; only rendering stops early when a
     newer change or another file supersedes it.
 -   No syntax highlighting; images are not loaded.
--   Distribution outside your own Mac needs Developer ID signing,
-    hardened runtime and notarization, which this repository does not
-    set up.
+-   The direct-download build has no Developer ID signature or
+    notarization. Managed Macs may disallow the first-launch exception.
 
 ## License
 

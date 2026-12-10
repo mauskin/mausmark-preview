@@ -111,6 +111,33 @@ final class MarkdownTests: XCTestCase {
     func testMultilineInlineHTML() {
         XCTAssertEqual(render("foo <a\nhref=\"x\">y</a>\n").string, "foo <a href=\"x\">y</a>\n")
     }
+    func testProgressivePreviewResolvesReferencesAndPreservesSelection() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".md")
+        let source = "# Book\n\n[link][end]\n\n" + String(repeating: "A paragraph 🐋.\n\n", count: 6000)
+            + "[end]: https://example.com\n\nLast paragraph.\n"
+        try Data(source.utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let controller = PreviewViewController()
+        let text = controller.view.subviews.compactMap { $0 as? NSScrollView }.first!.documentView as! NSTextView
+        let ready = expectation(description: "opening")
+        controller.preparePreviewOfFile(at: url) { _ in
+            XCTAssertTrue(text.string.hasPrefix("Book\n"))
+            XCTAssertFalse(text.string.contains("Last paragraph."))
+            text.setSelectedRange(NSRange(location: 0, length: 4))
+            ready.fulfill()
+        }
+        wait(for: [ready], timeout: 5)
+        let finished = expectation(for: NSPredicate { _, _ in text.string.hasSuffix("Last paragraph.\n") }, evaluatedWith: nil)
+        wait(for: [finished], timeout: 5)
+        XCTAssertTrue(text.textStorage!.isEqual(to: render(source)))
+        XCTAssertEqual(text.selectedRange(), NSRange(location: 0, length: 4))
+        controller.viewDidDisappear()
+    }
+    func testOpeningEndsInsideUTF8ScalarInLongParagraph() throws {
+        let line = String(repeating: "a", count: MarkdownInput.openingBytes - 1)
+        let bytes = Data((line + "🐋tail").utf8)
+        XCTAssertEqual(try MarkdownInput.renderOpening(bytes, token: Cancellation())?.string, line + "\n")
+    }
     func testLibraryMatchesHeaderABI() {
         XCTAssertEqual(Int(mb_abi_version()), MB_ABI_VERSION)
     }

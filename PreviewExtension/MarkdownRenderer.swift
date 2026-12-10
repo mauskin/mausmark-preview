@@ -12,6 +12,20 @@ enum MarkdownInputError: LocalizedError {
 }
 
 enum MarkdownInput {
+    static let openingBytes = 4 * 1024
+    // The full parse reconciles open blocks and forward references later.
+    static func renderOpening(_ data: Data, token: Cancellation) throws -> NSAttributedString? {
+        var end = min(openingBytes, data.count)
+        while end > 0 && end < data.count && data[end] & 0xc0 == 0x80 { end -= 1 }
+        if let newline = data[..<end].lastIndex(of: 10), newline >= end / 2 {
+            end = newline + 1
+            if let blank = data[..<end].range(of: Data([10, 10]), options: .backwards),
+               blank.upperBound >= end / 2 { end = blank.upperBound }
+        }
+        guard let doc = try parse(Data(data.prefix(end))) else { return nil }
+        let output = try MarkdownRenderer(doc, cancellation: token).render()
+        return output.length > 0 && !doc.failed ? output : nil
+    }
     // mm_parse's input bound; there is no preview-specific size limit.
     static let limit = Int(Int32.max) - 64
     static func parse(_ data: Data) throws -> MarkdownDocument? {
@@ -131,10 +145,12 @@ final class Cancellation {
 }
 
 final class MarkdownRenderer {
+    static let batchLength = 1 << 20 // UTF-16 units
     private typealias Attrs = [NSAttributedString.Key: Any]
     private let doc: MarkdownDocument
-    private let result = NSMutableAttributedString(string: "")
+    private var result = NSMutableAttributedString(string: "")
     private let body = NSFont.systemFont(ofSize: 15)
+    private lazy var prose = attrs(font: body, spacing: 10)
     private struct TraitKey: Hashable { let font: NSFont; let trait: UInt32 }
     private var traitFonts: [TraitKey: NSFont] = [:]
 
@@ -153,10 +169,27 @@ final class MarkdownRenderer {
         traitFonts[key] = converted
         return converted
     }
-    func render() throws -> NSAttributedString {
-        blocks(0, indent: 0, quote: false, tight: false)
+    func render(onBatch: ((NSAttributedString) -> Void)? = nil) throws -> NSAttributedString {
+        try cancellation?.check()
+        let complete = onBatch == nil ? nil : NSMutableAttributedString(string: "")
+        var threshold = 32 * 1024
+        func flush() {
+            guard let complete, let onBatch, result.length > 0 else { return }
+            let batch = result
+            result = NSMutableAttributedString(string: "")
+            complete.append(batch)
+            onBatch(batch)
+        }
+        blocks(0, indent: 0, quote: false, tight: false) {
+            if onBatch != nil && self.result.length >= threshold {
+                flush()
+                // Supply scroll headroom early, then amortize TextKit storage edits.
+                threshold = min(threshold * 2, Self.batchLength)
+            }
+        }
         if stopped { throw CancellationError() }
-        return result
+        flush()
+        return complete ?? result
     }
     private func link(_ destination: String, _ a: inout Attrs) {
         guard let url = URL(string: destination), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") else { return }
@@ -179,21 +212,28 @@ final class MarkdownRenderer {
         return [.font: font, .foregroundColor: color, .paragraphStyle: p]
     }
     private func append(_ s: String, _ a: [NSAttributedString.Key: Any]) { result.append(NSAttributedString(string: s, attributes: a)) }
-    private func blocks(_ i: Int, indent: CGFloat, quote: Bool, tight: Bool) {
+    private func blocks(_ i: Int, indent: CGFloat, quote: Bool, tight: Bool, afterBlock: () -> Void = {}) {
         children(i) { n in
+            defer { afterBlock() }
             let kind = doc.type(n)
             let color: NSColor = quote ? .secondaryLabelColor : .labelColor
             switch kind {
             case MB_PARAGRAPH, MB_HEADING:
                 let size: CGFloat = kind == MB_HEADING ? [28, 24, 21, 19, 17, 15][max(0, min(5, doc.level(n) - 1))] : 15
                 let font = kind == MB_HEADING ? NSFont.boldSystemFont(ofSize: size) : body
-                var a = attrs(font: font, color: color, indent: indent, spacing: tight ? 2 : 10)
+                var a = kind == MB_PARAGRAPH && !quote && !tight && indent == 0 ? prose : attrs(font: font, color: color, indent: indent, spacing: tight ? 2 : 10)
                 if kind == MB_HEADING {
                     let paragraph = (a[.paragraphStyle] as! NSParagraphStyle).mutableCopy() as! NSMutableParagraphStyle
                     paragraph.paragraphSpacingBefore = 16
                     a[.paragraphStyle] = paragraph
                 }
-                inlines(n, a); append("\n", a)
+                let first = n + 1, end = doc.end(n)
+                if first < end && doc.type(first) == MB_TEXT && doc.level(first) == MB_JOIN_NONE {
+                    let (value, next) = doc.textRun(first, end: end, join: true, decode: true, lines: Int32(MB_LINES_SOFT))
+                    if next == end { append(value + "\n", a); return }
+                    append(value, a); inlines(n, a, from: next)
+                } else { inlines(n, a) }
+                append("\n", a)
             case MB_BLOCKQUOTE: blocks(n, indent: indent + 22, quote: true, tight: tight)
             case MB_LIST:
                 var number = Int(doc.text(n)) ?? 1

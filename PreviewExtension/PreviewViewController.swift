@@ -60,10 +60,10 @@ private final class FileWatcher {
 }
 
 final class PreviewViewController: NSViewController, QLPreviewingController, NSTextViewDelegate {
-    private let text = PreviewTextView(usingTextLayoutManager: true)
+    private var text = PreviewTextView(usingTextLayoutManager: true)
     private var generation = 0
     private var cancellation: Cancellation?
-    private lazy var mode = NSSegmentedControl(labels: ["Rendered", "Plain Text"], trackingMode: .selectOne,
+    private lazy var mode = NSSegmentedControl(labels: ["Document", "Plain Text"], trackingMode: .selectOne,
                                                target: self, action: #selector(changePreviewMode))
     private var rendered: NSAttributedString?
     private var source = ""
@@ -71,9 +71,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
     private var pendingRefresh: DispatchWorkItem?
     private var previewURL: URL?
     private var suspended = false
-    override func loadView() {
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
+    private func configureTextView(in scroll: NSScrollView) {
         text.isEditable = false; text.isSelectable = true; text.delegate = self
         text.isAutomaticLinkDetectionEnabled = false
         text.isAutomaticQuoteSubstitutionEnabled = false
@@ -88,6 +86,11 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
         // Link colors come from the rendered string.
         text.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         scroll.documentView = text
+    }
+    override func loadView() {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        configureTextView(in: scroll)
         let container = NSView()
         for child in [mode as NSView, scroll] {
             child.translatesAutoresizingMaskIntoConstraints = false
@@ -114,7 +117,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
     }
     func preparePreviewOfFile(at url: URL, completionHandler handler: @escaping (Error?) -> Void) {
         stopWatching(); previewURL = url; suspended = false; rendered = nil; source = ""
-        mode.selectedSegment = 0; mode.isEnabled = false
+        mode.selectedSegment = 0; mode.isEnabled = true; mode.setEnabled(false, forSegment: 1)
+        // Clearing a laid-out book through text.string performs a whole-document edit.
+        if (text.textStorage?.length ?? 0) > MarkdownInput.openingBytes, let scroll = text.enclosingScrollView {
+            text = PreviewTextView(usingTextLayoutManager: true)
+            configureTextView(in: scroll)
+            scroll.contentView.scroll(to: .zero)
+        }
         text.string = "Loading…"
         startWatching(url)
         load(url, initial: true, retries: 0, completion: handler)
@@ -156,11 +165,23 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result: Result<NSAttributedString?, Error>
             var original = ""
+            var opening: NSAttributedString?
+            var sentReady = false
             do {
                 try token.check()
                 let file = try FileHandle(forReadingFrom: url)
                 defer { try? file.close() }
-                var data = Data()
+                var data = try file.read(upToCount: MarkdownInput.openingBytes + 1) ?? Data()
+                if initial && data.count > MarkdownInput.openingBytes,
+                   let prefix = try MarkdownInput.renderOpening(data, token: token) {
+                    opening = prefix
+                    DispatchQueue.main.sync {
+                        guard let self, self.generation == current else { return }
+                        self.setContent(prefix, preservePosition: false)
+                        completion?(nil)
+                        sentReady = true
+                    }
+                }
                 while data.count <= MarkdownInput.limit {
                     try token.check()
                     let chunk = try file.read(upToCount: min(1 << 20, MarkdownInput.limit + 1 - data.count)) ?? Data()
@@ -174,13 +195,23 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
                 // Render here too: it is the costly step and must not block the main thread.
                 if let doc = try MarkdownInput.parse(data) {
                     try token.check()
-                    let output = try MarkdownRenderer(doc, cancellation: token).render()
-                    result = .success(doc.failed ? NSAttributedString(string: "Unable to render this document because memory allocation failed.") : output)
+                    let renderer = MarkdownRenderer(doc, cancellation: token)
+                    let output: NSAttributedString
+                    if sentReady {
+                        output = try renderer.render { batch in
+                            self?.publish(batch, replacing: opening, current: current, token: token)
+                            opening = nil
+                        }
+                    } else { output = try renderer.render() }
+                    if doc.failed { throw MarkdownInputError.parse }
+                    result = .success(output)
                 } else { result = .success(nil) }
             } catch { result = .failure(error) }
             let source = original
+            let progressive = sentReady, installedFullOutput = sentReady && opening == nil
             DispatchQueue.main.async {
-                guard let self = self, self.generation == current else { completion?(nil); return }
+                defer { if !progressive { completion?(nil) } }
+                guard let self = self, self.generation == current else { return }
                 switch result {
                 case .success(let output):
                     if !initial && output == nil && retries > 0 {
@@ -189,7 +220,10 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
                     self.source = source
                     self.rendered = output ?? NSAttributedString(string: "This file is empty.")
                     self.mode.isEnabled = true
-                    self.display(preservePosition: !initial)
+                    self.mode.setEnabled(true, forSegment: 1)
+                    if !installedFullOutput {
+                        self.display(preservePosition: !initial || progressive)
+                    }
                 case .failure(let error):
                     if !initial && retries > 0 { self.retry(url, current: current, retries: retries - 1); return }
                     if initial || error is MarkdownInputError {
@@ -197,7 +231,6 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
                         self.text.string = "Unable to preview this file: \(error.localizedDescription)"
                     }
                 }
-                completion?(nil)
             }
         }
     }
@@ -208,6 +241,27 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
         }
         pendingRefresh = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200), execute: work)
+    }
+    // Called by the rendering worker. Keep at most one storage edit outstanding.
+    private func publish(_ batch: NSAttributedString, replacing opening: NSAttributedString?, current: Int, token: Cancellation) {
+        var start = 0, replace = opening != nil
+        if let opening, batch.length >= opening.length,
+           batch.attributedSubstring(from: NSRange(location: 0, length: opening.length)).isEqual(to: opening) {
+            start = opening.length
+            replace = false
+        }
+        while start < batch.length && !token.isCancelled {
+            var end = min(start + MarkdownRenderer.batchLength, batch.length)
+            if end < batch.length && CFStringIsSurrogateLowCharacter((batch.string as NSString).character(at: end)) { end += 1 }
+            let piece = batch.attributedSubstring(from: NSRange(location: start, length: end - start))
+            DispatchQueue.main.sync {
+                guard generation == current else { return }
+                if replace { setContent(piece, preservePosition: true) }
+                else { text.textStorage?.append(piece) }
+            }
+            replace = false
+            start = end
+        }
     }
     private func setContent(_ content: NSAttributedString, preservePosition: Bool) {
         let selected = text.selectedRange()
