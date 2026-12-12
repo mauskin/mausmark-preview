@@ -9,74 +9,37 @@ private final class PreviewTextView: NSTextView {
     }
 }
 
-// A vnode source follows an inode, not a pathname. Polling only the pathname's
-// identity lets us reattach after an atomic save without watching its directory.
-private final class FileWatcher {
-    private let url: URL
-    private let changed: () -> Void
-    private var source: DispatchSourceFileSystemObject?
-    private var timer: DispatchSourceTimer?
-    private var identity: (dev_t, ino_t)?
+// Track replacements and edits, ignoring Finder's last-used-date attribute.
+private struct FileStamp: Equatable {
+    let inode: ino_t
+    let size: off_t
+    let seconds: Int
+    let nanos: Int
 
-    init(url: URL, changed: @escaping () -> Void) {
-        self.url = url; self.changed = changed
-        reattach()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 1, repeating: 1)
-        timer.setEventHandler { [weak self] in self?.checkIdentity() }
-        self.timer = timer; timer.resume()
-    }
-    private func checkIdentity() {
+    init?(_ url: URL) {
         var info = stat()
-        let exists = url.withUnsafeFileSystemRepresentation { path in path.map { stat($0, &info) == 0 } ?? false }
-        if !exists {
-            if identity != nil { detach(); changed() }
-        } else if identity == nil || identity!.0 != info.st_dev || identity!.1 != info.st_ino {
-            reattach()
-            if identity != nil { changed() }
-        }
+        guard stat(url.path, &info) == 0 else { return nil }
+        inode = info.st_ino
+        size = info.st_size
+        seconds = info.st_mtimespec.tv_sec
+        nanos = info.st_mtimespec.tv_nsec
     }
-    private func detach() { source?.cancel(); source = nil; identity = nil }
-    private func reattach() {
-        detach()
-        let fd = url.withUnsafeFileSystemRepresentation { path in path.map { open($0, O_EVTONLY) } ?? -1 }
-        guard fd >= 0 else { return }
-        var info = stat()
-        guard fstat(fd, &info) == 0 else { close(fd); return }
-        identity = (info.st_dev, info.st_ino)
-        // No .attrib: Finder writes a last-used-date xattr whenever Quick Look opens the
-        // file, which would re-render every preview right after it appears.
-        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .extend, .rename, .delete, .revoke], queue: .main)
-        source.setEventHandler { [weak self, weak source] in
-            guard let self = self, let source = source else { return }
-            if !source.data.intersection([.rename, .delete, .revoke]).isEmpty { self.reattach() }
-            self.changed()
-        }
-        source.setCancelHandler { close(fd) }
-        self.source = source; source.resume()
-    }
-    func stop() { timer?.cancel(); timer = nil; detach() }
-    deinit { stop() }
 }
 
 final class PreviewViewController: NSViewController, QLPreviewingController, NSTextViewDelegate {
     private var text = PreviewTextView(usingTextLayoutManager: true)
-    private var generation = 0
     private var cancellation: Cancellation?
     private lazy var mode = NSSegmentedControl(labels: ["Document", "Plain Text"], trackingMode: .selectOne,
                                                target: self, action: #selector(changePreviewMode))
     private var rendered: NSAttributedString?
     private var source = ""
-    private var watcher: FileWatcher?
+    private var watcher: DispatchSourceTimer?
     private var pendingRefresh: DispatchWorkItem?
     private var previewURL: URL?
     private var suspended = false
     private func configureTextView(in scroll: NSScrollView) {
         text.isEditable = false; text.isSelectable = true; text.delegate = self
         text.isAutomaticLinkDetectionEnabled = false
-        text.isAutomaticQuoteSubstitutionEnabled = false
-        text.isAutomaticDashSubstitutionEnabled = false
-        text.isAutomaticTextReplacementEnabled = false
         text.isVerticallyResizable = true; text.isHorizontallyResizable = false
         text.autoresizingMask = [.width]
         text.textContainer?.widthTracksTextView = true
@@ -138,29 +101,37 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
             suspended = false; startWatching(url); scheduleRefresh()
         }
     }
-    deinit { watcher?.stop(); pendingRefresh?.cancel(); cancellation?.cancel() }
+    deinit { watcher?.cancel(); pendingRefresh?.cancel(); cancellation?.cancel() }
 
     private func stopWatching() {
-        generation += 1; cancellation?.cancel(); cancellation = nil
+        cancellation?.cancel(); cancellation = nil
         pendingRefresh?.cancel(); pendingRefresh = nil
-        watcher?.stop(); watcher = nil
+        watcher?.cancel(); watcher = nil
     }
     private func startWatching(_ url: URL) {
-        watcher = FileWatcher(url: url) { [weak self] in self?.scheduleRefresh() }
+        var previous = FileStamp(url)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(300))
+        timer.setEventHandler { [weak self] in
+            let current = FileStamp(url)
+            guard current != previous else { return }
+            previous = current
+            if current != nil { self?.scheduleRefresh() }
+        }
+        watcher = timer
+        timer.resume()
     }
-    private func scheduleRefresh() {
-        generation += 1; cancellation?.cancel()
+    private func scheduleRefresh(retries: Int = 3) {
+        cancellation?.cancel(); cancellation = nil
         pendingRefresh?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, let url = self.previewURL else { return }
-            self.load(url, initial: false, retries: 3, completion: nil)
+            self.load(url, initial: false, retries: retries, completion: nil)
         }
         pendingRefresh = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
     }
     private func load(_ url: URL, initial: Bool, retries: Int, completion: ((Error?) -> Void)?) {
-        generation += 1; let current = generation
-        cancellation?.cancel()
         let token = Cancellation(); cancellation = token
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result: Result<NSAttributedString?, Error>
@@ -171,12 +142,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
                 try token.check()
                 let file = try FileHandle(forReadingFrom: url)
                 defer { try? file.close() }
-                var data = try file.read(upToCount: MarkdownInput.openingBytes + 1) ?? Data()
-                if initial && data.count > MarkdownInput.openingBytes,
+                let threshold = 64 * 1024
+                var data = try file.read(upToCount: threshold + 1) ?? Data()
+                if initial && data.count > threshold,
                    let prefix = try MarkdownInput.renderOpening(data, token: token) {
                     opening = prefix
                     DispatchQueue.main.sync {
-                        guard let self, self.generation == current else { return }
+                        guard let self, self.cancellation === token else { return }
                         self.setContent(prefix, preservePosition: false)
                         completion?(nil)
                         sentReady = true
@@ -189,17 +161,15 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
                     data.append(chunk)
                 }
                 try token.check()
-                guard data.count <= MarkdownInput.limit else { throw MarkdownInputError.tooLarge }
-                guard let decoded = String(data: data, encoding: .utf8) else { throw MarkdownInputError.invalidUTF8 }
-                original = decoded
                 // Render here too: it is the costly step and must not block the main thread.
-                if let doc = try MarkdownInput.parse(data) {
+                if let (decoded, doc) = try MarkdownInput.parse(data) {
+                    original = decoded
                     try token.check()
                     let renderer = MarkdownRenderer(doc, cancellation: token)
                     let output: NSAttributedString
                     if sentReady {
                         output = try renderer.render { batch in
-                            self?.publish(batch, replacing: opening, current: current, token: token)
+                            self?.publish(batch, replacing: opening, token: token)
                             opening = nil
                         }
                     } else { output = try renderer.render() }
@@ -211,11 +181,11 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
             let progressive = sentReady, installedFullOutput = sentReady && opening == nil
             DispatchQueue.main.async {
                 defer { if !progressive { completion?(nil) } }
-                guard let self = self, self.generation == current else { return }
+                guard let self, self.cancellation === token else { return }
                 switch result {
                 case .success(let output):
                     if !initial && output == nil && retries > 0 {
-                        self.retry(url, current: current, retries: retries - 1); return
+                        self.scheduleRefresh(retries: retries - 1); return
                     }
                     self.source = source
                     self.rendered = output ?? NSAttributedString(string: "This file is empty.")
@@ -225,7 +195,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
                         self.display(preservePosition: !initial || progressive)
                     }
                 case .failure(let error):
-                    if !initial && retries > 0 { self.retry(url, current: current, retries: retries - 1); return }
+                    if !initial && retries > 0 { self.scheduleRefresh(retries: retries - 1); return }
                     if initial || error is MarkdownInputError {
                         self.mode.isEnabled = false; self.rendered = nil; self.source = ""
                         self.text.string = "Unable to preview this file: \(error.localizedDescription)"
@@ -234,16 +204,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
             }
         }
     }
-    private func retry(_ url: URL, current: Int, retries: Int) {
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.generation == current else { return }
-            self.load(url, initial: false, retries: retries, completion: nil)
-        }
-        pendingRefresh = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200), execute: work)
-    }
     // Called by the rendering worker. Keep at most one storage edit outstanding.
-    private func publish(_ batch: NSAttributedString, replacing opening: NSAttributedString?, current: Int, token: Cancellation) {
+    private func publish(_ batch: NSAttributedString, replacing opening: NSAttributedString?, token: Cancellation) {
         var start = 0, replace = opening != nil
         if let opening, batch.length >= opening.length,
            batch.attributedSubstring(from: NSRange(location: 0, length: opening.length)).isEqual(to: opening) {
@@ -255,7 +217,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, NST
             if end < batch.length && CFStringIsSurrogateLowCharacter((batch.string as NSString).character(at: end)) { end += 1 }
             let piece = batch.attributedSubstring(from: NSRange(location: start, length: end - start))
             DispatchQueue.main.sync {
-                guard generation == current else { return }
+                guard cancellation === token else { return }
                 if replace { setContent(piece, preservePosition: true) }
                 else { text.textStorage?.append(piece) }
             }

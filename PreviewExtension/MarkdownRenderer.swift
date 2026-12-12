@@ -22,19 +22,19 @@ enum MarkdownInput {
             if let blank = data[..<end].range(of: Data([10, 10]), options: .backwards),
                blank.upperBound >= end / 2 { end = blank.upperBound }
         }
-        guard let doc = try parse(Data(data.prefix(end))) else { return nil }
+        guard let (_, doc) = try parse(Data(data.prefix(end))) else { return nil }
         let output = try MarkdownRenderer(doc, cancellation: token).render()
         return output.length > 0 && !doc.failed ? output : nil
     }
     // mm_parse's input bound; there is no preview-specific size limit.
     static let limit = Int(Int32.max) - 64
-    static func parse(_ data: Data) throws -> MarkdownDocument? {
+    static func parse(_ data: Data) throws -> (String, MarkdownDocument)? {
         guard data.count <= limit else { throw MarkdownInputError.tooLarge }
         let bytes = data.starts(with: [0xef, 0xbb, 0xbf]) ? data.dropFirst(3) : data[...]
-        guard String(data: bytes, encoding: .utf8) != nil else { throw MarkdownInputError.invalidUTF8 }
+        guard let source = String(data: bytes, encoding: .utf8) else { throw MarkdownInputError.invalidUTF8 }
         if bytes.isEmpty { return nil }
         guard let doc = MarkdownDocument(data: Data(bytes)) else { throw MarkdownInputError.parse }
-        return doc
+        return (source, doc)
     }
 }
 
@@ -78,42 +78,41 @@ final class MarkdownDocument {
 // TextKit 2 does not lay out NSTextTable, so a table is one tab-aligned
 // paragraph per row, each cell led by a tab. Column widths are known only at
 // the end, when the tab stops are set on every row.
-private final class TabTable {
-    private let result: NSMutableAttributedString
-    private var aligns: [Int: NSTextAlignment] = [:], widths: [Int: CGFloat] = [:]
-    private var rows: [NSRange] = [], header = -1
-    private var rowStart = 0, cellStart = 0
-    private(set) var column = 0, inRow = false, inCell = false
-    init(_ result: NSMutableAttributedString) { self.result = result }
-    func beginRow() {
-        if inRow { return }
-        rowStart = result.length; column = 0; inRow = true
-    }
-    func beginCell(_ a: [NSAttributedString.Key: Any], header isHeader: Bool, align: (Int) -> NSTextAlignment?) {
-        beginRow(); endCell()
-        result.append(NSAttributedString(string: "\t", attributes: a))
-        cellStart = result.length; inCell = true
-        if aligns[column] == nil { aligns[column] = align(column) }
-        if isHeader { header = rows.count }
-    }
-    func endCell() {
-        guard inCell else { return }
-        let width = result.attributedSubstring(from: NSRange(location: cellStart, length: result.length - cellStart)).size().width
-        widths[column] = max(widths[column] ?? 0, ceil(width))
-        column += 1; inCell = false
-    }
-    func endRow(_ a: [NSAttributedString.Key: Any]) {
-        guard inRow else { return }
-        endCell()
-        result.append(NSAttributedString(string: "\n", attributes: a))
-        rows.append(NSRange(location: rowStart, length: result.length - rowStart)); inRow = false
-    }
-    func finish(indent: CGFloat) {
+private extension MarkdownRenderer {
+    func table(_ n: Int, indent: CGFloat, color: NSColor) {
+        var rows: [NSRange] = []
+        var aligns: [NSTextAlignment] = []
+        var widths: [CGFloat] = []
+        children(n) { row in
+            var cells: [Int] = []
+            children(row) { cells.append($0) }
+            if rows.isEmpty {
+                aligns = cells.map {
+                    switch doc.level($0) {
+                    case MB_ALIGN_CENTER: return .center
+                    case MB_ALIGN_RIGHT: return .right
+                    default: return .left
+                    }
+                }
+                widths = Array(repeating: 0, count: cells.count)
+            }
+            let a = attrs(font: rows.isEmpty ? .boldSystemFont(ofSize: 15) : body, color: color, spacing: 0)
+            let rowStart = result.length
+            for column in aligns.indices {
+                append("\t", a)
+                guard column < cells.count else { continue }
+                let start = result.length
+                inlines(cells[column], a)
+                let range = NSRange(location: start, length: result.length - start)
+                widths[column] = max(widths[column], ceil(result.attributedSubstring(from: range).size().width))
+            }
+            append("\n", a)
+            rows.append(NSRange(location: rowStart, length: result.length - rowStart))
+        }
         let start = indent + 8, gap: CGFloat = 20
         var tabs: [NSTextTab] = [], x = start
-        for c in 0..<((widths.keys.max() ?? -1) + 1) {
-            let w = widths[c] ?? 0
-            switch aligns[c] ?? .left {
+        for (c, w) in widths.enumerated() {
+            switch aligns[c] {
             case .right: tabs.append(NSTextTab(textAlignment: .right, location: x + w))
             case .center: tabs.append(NSTextTab(textAlignment: .center, location: x + w / 2))
             default: tabs.append(NSTextTab(textAlignment: .left, location: x))
@@ -126,13 +125,13 @@ private final class TabTable {
             return p
         }
         for (i, r) in rows.enumerated() { result.addAttribute(.paragraphStyle, value: style(i == rows.count - 1 ? 10 : 2), range: r) }
-        guard header >= 0, header < rows.count - 1 else { return }
+        guard rows.count > 1 else { return }
         let font = NSFont.systemFont(ofSize: 15)
         let dash = NSAttributedString(string: "─", attributes: [.font: font]).size().width
         let line = String(repeating: "─", count: max(1, Int(((x - gap - start) / dash).rounded(.up))))
         let p = style(2); p.firstLineHeadIndent = start
         result.insert(NSAttributedString(string: line + "\n", attributes: [.font: font, .foregroundColor: NSColor.separatorColor, .paragraphStyle: p]),
-                      at: NSMaxRange(rows[header]))
+                      at: NSMaxRange(rows[0]))
     }
 }
 
@@ -205,10 +204,12 @@ final class MarkdownRenderer {
             if visited & 255 == 0, cancellation?.isCancelled == true { stopped = true }
         }
     }
-    private func attrs(font: NSFont, color: NSColor = .labelColor, indent: CGFloat = 0, spacing: CGFloat = 8) -> [NSAttributedString.Key: Any] {
+    private func attrs(font: NSFont, color: NSColor = .labelColor, indent: CGFloat = 0, spacing: CGFloat = 8,
+                       configure: (NSMutableParagraphStyle) -> Void = { _ in }) -> Attrs {
         let p = NSMutableParagraphStyle()
         p.headIndent = indent; p.firstLineHeadIndent = indent
         p.paragraphSpacing = spacing; p.lineSpacing = 3
+        configure(p)
         return [.font: font, .foregroundColor: color, .paragraphStyle: p]
     }
     private func append(_ s: String, _ a: [NSAttributedString.Key: Any]) { result.append(NSAttributedString(string: s, attributes: a)) }
@@ -221,11 +222,9 @@ final class MarkdownRenderer {
             case MB_PARAGRAPH, MB_HEADING:
                 let size: CGFloat = kind == MB_HEADING ? [28, 24, 21, 19, 17, 15][max(0, min(5, doc.level(n) - 1))] : 15
                 let font = kind == MB_HEADING ? NSFont.boldSystemFont(ofSize: size) : body
-                var a = kind == MB_PARAGRAPH && !quote && !tight && indent == 0 ? prose : attrs(font: font, color: color, indent: indent, spacing: tight ? 2 : 10)
-                if kind == MB_HEADING {
-                    let paragraph = (a[.paragraphStyle] as! NSParagraphStyle).mutableCopy() as! NSMutableParagraphStyle
-                    paragraph.paragraphSpacingBefore = 16
-                    a[.paragraphStyle] = paragraph
+                let a = kind == MB_PARAGRAPH && !quote && !tight && indent == 0 ? prose :
+                    attrs(font: font, color: color, indent: indent, spacing: tight ? 2 : 10) {
+                        if kind == MB_HEADING { $0.paragraphSpacingBefore = 16 }
                 }
                 let first = n + 1, end = doc.end(n)
                 if first < end && doc.type(first) == MB_TEXT && doc.level(first) == MB_JOIN_NONE {
@@ -239,23 +238,20 @@ final class MarkdownRenderer {
                 var number = Int(doc.text(n)) ?? 1
                 let ordered = doc.flags(n) & MB_LIST_ORDERED != 0
                 let loose = doc.flags(n) & MB_LIST_LOOSE != 0
+                let a = attrs(font: body, color: color, indent: indent, spacing: loose ? 8 : 2) {
+                    $0.headIndent = indent + 24
+                    $0.tabStops = [NSTextTab(textAlignment: .left, location: indent + 24)]
+                }
                 children(n) { item in
-                    var a = attrs(font: body, color: color, indent: indent, spacing: loose ? 8 : 2)
-                    let paragraph = (a[.paragraphStyle] as! NSParagraphStyle).mutableCopy() as! NSMutableParagraphStyle
-                    paragraph.firstLineHeadIndent = indent
-                    paragraph.headIndent = indent + 24
-                    paragraph.tabStops = [NSTextTab(textAlignment: .left, location: indent + 24)]
-                    a[.paragraphStyle] = paragraph
                     append(ordered ? "\(number).\t" : "•\t", a)
                     number += 1
                     blocks(item, indent: indent + 24, quote: quote, tight: !loose)
                 }
             case MB_CODE_BLOCK, MB_HTML_BLOCK, MB_CUSTOM:
-                var a = attrs(font: .monospacedSystemFont(ofSize: 13, weight: .regular), color: color, indent: indent + 10, spacing: 10)
+                var a = attrs(font: .monospacedSystemFont(ofSize: 13, weight: .regular), color: color, indent: indent + 10, spacing: 10) {
+                    $0.lineBreakMode = .byCharWrapping
+                }
                 a[.backgroundColor] = NSColor.controlBackgroundColor
-                let paragraph = (a[.paragraphStyle] as! NSParagraphStyle).mutableCopy() as! NSMutableParagraphStyle
-                paragraph.lineBreakMode = .byCharWrapping
-                a[.paragraphStyle] = paragraph
                 if doc.end(n) > n + 1 { inlines(n, a, literal: true, from: kind == MB_CODE_BLOCK ? doc.content(n) : nil) }
                 else { append(doc.text(n), a) }
                 append("\n", a)
@@ -265,35 +261,6 @@ final class MarkdownRenderer {
             default: blocks(n, indent: indent, quote: quote, tight: tight)
             }
         }
-    }
-    // The first row is the header and fixes the columns and their alignment;
-    // other rows may have fewer cells (padded) or more (dropped, as in GFM).
-    private func table(_ n: Int, indent: CGFloat, color: NSColor) {
-        let table = TabTable(result)
-        var aligns: [NSTextAlignment] = []
-        var header = true
-        children(n) { r in
-            var sources: [Int] = []
-            children(r) { sources.append($0) }
-            if header {
-                aligns = sources.map {
-                    switch doc.level($0) {
-                    case MB_ALIGN_CENTER: return .center
-                    case MB_ALIGN_RIGHT: return .right
-                    default: return .left
-                    }
-                }
-            }
-            let a = attrs(font: header ? .boldSystemFont(ofSize: 15) : body, color: color, spacing: 0)
-            table.beginRow()
-            for column in 0..<aligns.count {
-                table.beginCell(a, header: header) { aligns[$0] }
-                if column < sources.count { inlines(sources[column], a) }
-            }
-            table.endRow(a)
-            header = false
-        }
-        table.finish(indent: indent)
     }
     private func inlines(_ i: Int, _ a: [NSAttributedString.Key: Any], literal: Bool = false, from: Int? = nil) {
         var afterHardBreak = false
